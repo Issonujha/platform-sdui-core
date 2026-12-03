@@ -63,6 +63,7 @@ export interface DynamicTableProps<T = any> {
   emptyMessage?: string;
   exportFilename?: string;
   exportEndpoint?: string;
+  timeZone?: string;
   tableActions?: React.ReactNode | TableActionItem[];
   extraHeaderActions?: React.ReactNode;
   compact?: boolean;
@@ -185,6 +186,7 @@ export function DynamicTable<T = any>({
   enableLiveReload,
   defaultLiveReload,
   showGlobalFilters,
+  timeZone,
 }: DynamicTableProps<T>) {
   // Normalize incoming data (can be DataTableResponse or Array)
   const isResponseObject = Boolean(rawData && typeof rawData === 'object' && !Array.isArray(rawData));
@@ -829,7 +831,7 @@ export function DynamicTable<T = any>({
             </head>
             <body>
               <h1>${escapeXml(title || 'Records Export')}</h1>
-              <div class="meta">Exported on ${new Date().toLocaleString()} · ${count} records</div>
+              <div class="meta">Exported on ${new Date().toLocaleString('en-IN', timeZone ? { timeZone } : undefined)} · ${count} records</div>
               <table>
                 <thead><tr>${printHeaders}</tr></thead>
                 <tbody>${printRows}</tbody>
@@ -1010,9 +1012,12 @@ export function DynamicTable<T = any>({
     if (type === 'date' || type === 'datetime') {
       const d = new Date(val as string);
       if (!isNaN(d.getTime())) {
+        const opts: Intl.DateTimeFormatOptions = type === 'datetime'
+          ? { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', ...(timeZone ? { timeZone } : {}) }
+          : { day: '2-digit', month: 'short', year: 'numeric', ...(timeZone ? { timeZone } : {}) };
         return (
           <span style={{ fontSize: '0.78rem', color: '#475569' }}>
-            {d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+            {d.toLocaleDateString('en-IN', opts)}
           </span>
         );
       }
@@ -2418,7 +2423,7 @@ export function DynamicTable<T = any>({
                             )}
                             {(item as any).createdAt && (
                               <span style={{ fontSize: '0.68rem', color: '#94A3B8' }}>
-                                {new Date((item as any).createdAt).toLocaleDateString()}
+                                {new Date((item as any).createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', ...(timeZone ? { timeZone } : {}) })}
                               </span>
                             )}
                           </div>
