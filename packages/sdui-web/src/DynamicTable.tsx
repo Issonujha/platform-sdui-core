@@ -1,4 +1,6 @@
 import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react';
+// @ts-ignore - react-dom is a host runtime dependency
+import { createPortal } from 'react-dom';
 import type {
   ColumnDef,
   DataTableResponse,
@@ -29,6 +31,8 @@ export interface DynamicTableProps<T = any> {
   data: DataTableResponse<T> | T[];
   columns?: ColumnDef<T>[];
   filters?: FilterDef[];
+  /** Legacy alias for `filters`. */
+  customFilters?: FilterDef[];
   loading?: boolean;
   error?: string | null;
   userRoles?: string[];
@@ -71,6 +75,16 @@ export interface DynamicTableProps<T = any> {
   enableLiveReload?: boolean;
   defaultLiveReload?: number;
   showGlobalFilters?: boolean;
+  /** Force client-side filtering/sorting/pagination even when server callbacks are present. */
+  clientSide?: boolean;
+  /** Optional identifier for persisting column widths, hidden columns, and page size in localStorage. */
+  tableId?: string;
+  /** Enable interactive drag-to-resize on table column headers (default: true). */
+  enableColumnResize?: boolean;
+  /** Enable full-page / fullscreen expand toggle in toolbar (default: true). */
+  enableFullPage?: boolean;
+  /** Auto-switch to cards view on narrow (<768px) viewports when uncontrolled (default: true). */
+  autoMobileCards?: boolean;
 }
 
 const STAGE_PALETTES = [
@@ -144,7 +158,8 @@ function extractEntityDisplay(val: any): string {
 export function DynamicTable<T = any>({
   data: rawData,
   columns: customColumns,
-  filters: customFilters,
+  filters: customFiltersProp,
+  customFilters: customFiltersAlias,
   loading = false,
   error = null,
   userRoles = [],
@@ -187,19 +202,31 @@ export function DynamicTable<T = any>({
   defaultLiveReload,
   showGlobalFilters,
   timeZone,
+  clientSide,
+  tableId,
+  enableColumnResize = true,
+  enableFullPage = true,
+  autoMobileCards = true,
 }: DynamicTableProps<T>) {
+  const customFilters = customFiltersProp && customFiltersProp.length > 0 ? customFiltersProp : customFiltersAlias;
   // Normalize incoming data (can be DataTableResponse or Array)
   const isResponseObject = Boolean(rawData && typeof rawData === 'object' && !Array.isArray(rawData));
   const normalizedData: DataTableResponse<T> = useMemo(() => {
     if (isResponseObject) {
       const resp = rawData as DataTableResponse<T>;
+      const resolvedLast =
+        typeof resp.last === 'boolean'
+          ? resp.last
+          : typeof (resp as any).isLast === 'boolean'
+          ? (resp as any).isLast
+          : true;
       return {
         content: Array.isArray(resp.content) ? resp.content : [],
         totalElements: typeof resp.totalElements === 'number' ? resp.totalElements : (resp.content?.length || 0),
         totalPages: typeof resp.totalPages === 'number' ? resp.totalPages : 1,
         pageNumber: typeof resp.pageNumber === 'number' ? resp.pageNumber : 0,
         pageSize: typeof resp.pageSize === 'number' ? resp.pageSize : defaultRowsPerPage,
-        last: typeof resp.last === 'boolean' ? resp.last : true,
+        last: resolvedLast,
         columns: Array.isArray(resp.columns) ? resp.columns : [],
         filters: Array.isArray(resp.filters) ? resp.filters : [],
         sortBy: resp.sortBy,
@@ -225,11 +252,28 @@ export function DynamicTable<T = any>({
     };
   }, [rawData, isResponseObject, defaultRowsPerPage, enableExport, enableLiveReload]);
 
-  // Dynamic View Mode
+  // Dynamic View Mode + responsive mobile-web auto-cards
+  const userToggledViewRef = useRef(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (e: MediaQueryListEvent) => setIsNarrowViewport(e.matches);
+    setIsNarrowViewport(mq.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
   const [internalViewMode, setInternalViewMode] = useState<TableViewMode>('table');
   const activeView: TableViewMode = controlledViewMode ?? internalViewMode;
 
   const setViewMode = (mode: TableViewMode) => {
+    userToggledViewRef.current = true;
     setInternalViewMode(mode);
     onViewModeChange?.(mode);
   };
@@ -252,8 +296,77 @@ export function DynamicTable<T = any>({
     return activeFilters !== undefined ? activeFilters : internalFilters;
   }, [activeFilters, internalFilters]);
 
-  // Column header filter popover state
+  // Client-side pagination fallback state (used when rawData is an array or no onPageChange is provided)
+  const storageKey = tableId ? `sdui_dt_${tableId}` : null;
+  const readPersistedLayout = useCallback(() => {
+    if (!storageKey || typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }, [storageKey]);
+
+  const [internalPage, setInternalPage] = useState(0);
+  const [internalPageSize, setInternalPageSize] = useState<number>(() => {
+    const persisted = readPersistedLayout();
+    return typeof persisted?.pageSize === 'number' ? persisted.pageSize : defaultRowsPerPage;
+  });
+
+  // Full-Page / Fullscreen state
+  const [isFullPage, setIsFullPage] = useState(false);
+  useEffect(() => {
+    if (!isFullPage || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsFullPage(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullPage]);
+
+  // Column widths & drag-to-resize state
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>(() => {
+    const persisted = readPersistedLayout();
+    return persisted?.columnWidths && typeof persisted.columnWidths === 'object' ? persisted.columnWidths : {};
+  });
+
+  const startColumnResize = useCallback(
+    (colKey: string, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const th = (e.currentTarget as HTMLElement).closest('th');
+      const startWidth = columnWidths[colKey] || (th ? th.getBoundingClientRect().width : 140);
+      const startX = e.clientX;
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const delta = moveEvent.clientX - startX;
+        const nextWidth = Math.max(72, Math.min(640, Math.round(startWidth + delta)));
+        setColumnWidths((prev) => ({ ...prev, [colKey]: nextWidth }));
+      };
+
+      const onMouseUp = () => {
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onMouseUp);
+      };
+
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+    },
+    [columnWidths]
+  );
+
+  const resetColumnWidth = useCallback((colKey: string) => {
+    setColumnWidths((prev) => {
+      const next = { ...prev };
+      delete next[colKey];
+      return next;
+    });
+  }, []);
+
+  // Column header filter popover state + viewport anchor rect (prevents overflowX clipping)
   const [activeHeaderFilterCol, setActiveHeaderFilterCol] = useState<string | null>(null);
+  const [headerFilterAnchor, setHeaderFilterAnchor] = useState<{ top: number; left: number; right: number; alignRight: boolean } | null>(null);
   const headerFilterPopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -306,7 +419,27 @@ export function DynamicTable<T = any>({
     onSortChange?.(columnKey, nextDir);
   };
 
-  const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(new Set());
+  const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => {
+    const persisted = readPersistedLayout();
+    return Array.isArray(persisted?.hiddenColumns) ? new Set<string>(persisted.hiddenColumns) : new Set<string>();
+  });
+
+  useEffect(() => {
+    if (!storageKey || typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          columnWidths,
+          hiddenColumns: Array.from(hiddenColumns),
+          pageSize: internalPageSize,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [storageKey, columnWidths, hiddenColumns, internalPageSize]);
+
   const [expandedRows, setExpandedRows] = useState<Set<any>>(() => new Set());
 
   const toggleRowExpansion = useCallback((rowId: any) => {
@@ -434,7 +567,7 @@ export function DynamicTable<T = any>({
     const result = [...filters];
     const registeredKeys = new Set(result.map((f) => f.key || f.columnKey));
 
-    visibleColumns.forEach((col) => {
+    columns.forEach((col) => {
       if (col.filterable === false) return;
       if (registeredKeys.has(col.key)) return;
 
@@ -457,11 +590,30 @@ export function DynamicTable<T = any>({
       });
 
       const uniqueCount = distinct.size;
+      const colType = String(col.type || '').toLowerCase();
+      const colKeyLower = String(col.key || '').toLowerCase();
+      const isDateCol = colType === 'date' || colType === 'datetime' || colType === 'timestamp';
+      const isBooleanCol = colType === 'boolean';
+      const isFreeTextKey = /^(email|phone|phonenumber|mobile|ip|ipaddress|address|description|url|slug|id)$/i.test(colKeyLower);
       const isSelect =
-        col.type === 'badge' ||
-        (uniqueCount > 0 && uniqueCount <= 20);
+        colType === 'badge' ||
+        (colType !== 'text' && !isBooleanCol && !isFreeTextKey && uniqueCount > 0 && uniqueCount <= 20);
 
-      if (isSelect) {
+      if (isDateCol) {
+        result.push({
+          key: col.key,
+          label: col.label || (col as any).header || col.key,
+          type: 'DATE_RANGE',
+          columnKey: col.key,
+        });
+      } else if (isBooleanCol) {
+        result.push({
+          key: col.key,
+          label: col.label || (col as any).header || col.key,
+          type: 'BOOLEAN',
+          columnKey: col.key,
+        });
+      } else if (isSelect) {
         result.push({
           key: col.key,
           label: col.label || (col as any).header || col.key,
@@ -485,22 +637,183 @@ export function DynamicTable<T = any>({
     return result;
   }, [filters, visibleColumns, normalizedData.content, getCellValue]);
 
-  // Active filter entries
+  const isFilterValueActive = useCallback((v: unknown): boolean => {
+    if (v === undefined || v === null || v === '' || v === 'ALL' || v === 'all') return false;
+    if (Array.isArray(v) && v.length === 0) return false;
+    if (typeof v === 'object' && !Array.isArray(v)) {
+      const obj = v as Record<string, unknown>;
+      if ('from' in obj || 'to' in obj) {
+        return Boolean(obj.from || obj.to);
+      }
+    }
+    return true;
+  }, []);
+
+  // Active filter entries (ignores empty strings, 'ALL', empty arrays, and empty date ranges)
   const activeFilterEntries = useMemo(() => {
-    return Object.entries(effectiveFilters).filter(
-      ([_, v]) => v !== undefined && v !== null && v !== '' && v !== 'ALL' && v !== 'all'
-    );
-  }, [effectiveFilters]);
+    return Object.entries(effectiveFilters).filter(([_, v]) => isFilterValueActive(v));
+  }, [effectiveFilters, isFilterValueActive]);
 
   // Active filter count
   const activeFiltersCount = activeFilterEntries.length;
 
-  // Processed Content with client-side Search, Multi-Column Filtering, and Sorting
+  const updateFilterValue = useCallback(
+    (filterKey: string, nextVal: unknown) => {
+      const next = { ...effectiveFilters };
+      if (!isFilterValueActive(nextVal)) {
+        delete next[filterKey];
+      } else {
+        next[filterKey] = nextVal;
+      }
+      setInternalFilters(next);
+      setInternalPage(0);
+      onFilterChange?.(next);
+    },
+    [effectiveFilters, isFilterValueActive, onFilterChange]
+  );
+
+  const renderFilterControl = useCallback(
+    (boundFilter: FilterDef, opts?: { autoFocus?: boolean; placeholder?: string; allLabel?: string }) => {
+      const val = effectiveFilters[boundFilter.key];
+      const fType = boundFilter.type || 'SEARCH';
+      const inputStyle: React.CSSProperties = {
+        width: '100%',
+        padding: '6px 8px',
+        borderRadius: 6,
+        border: '1px solid var(--border-strong, #CBD5E1)',
+        fontSize: '0.78rem',
+        color: 'var(--text-main, #0F172A)',
+        backgroundColor: 'var(--surface-card, #FFFFFF)',
+        outline: 'none',
+        boxSizing: 'border-box',
+      };
+
+      if (fType === 'MULTI_SELECT' || (fType === 'FACET' && boundFilter.multiple)) {
+        const selected = Array.isArray(val) ? val.map(String) : val ? [String(val)] : [];
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 160, overflowY: 'auto' }}>
+            {(boundFilter.options || []).map((opt) => {
+              const optVal = String(opt.value);
+              const checked = selected.includes(optVal);
+              return (
+                <label
+                  key={optVal}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    fontSize: '0.76rem',
+                    cursor: 'pointer',
+                    padding: '3px 4px',
+                    borderRadius: 4,
+                    backgroundColor: checked ? 'rgba(99, 102, 241, 0.08)' : 'transparent',
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => {
+                        const nextList = checked ? selected.filter((s) => s !== optVal) : [...selected, optVal];
+                        updateFilterValue(boundFilter.key, nextList);
+                      }}
+                    />
+                    <span>{opt.label}</span>
+                  </span>
+                  {opt.count != null && (
+                    <span style={{ fontSize: '0.68rem', color: 'var(--text-muted, #64748B)' }}>{opt.count}</span>
+                  )}
+                </label>
+              );
+            })}
+          </div>
+        );
+      }
+
+      if (fType === 'SELECT' || fType === 'FACET') {
+        return (
+          <select
+            autoFocus={opts?.autoFocus}
+            value={String(val || '')}
+            onChange={(e) => updateFilterValue(boundFilter.key, e.target.value)}
+            style={inputStyle}
+          >
+            <option value="">{opts?.allLabel || `All ${boundFilter.label}`}</option>
+            {(boundFilter.options || []).map((opt) => (
+              <option key={String(opt.value)} value={String(opt.value)}>
+                {opt.label}{opt.count != null ? ` (${opt.count})` : ''}
+              </option>
+            ))}
+          </select>
+        );
+      }
+
+      if (fType === 'BOOLEAN') {
+        return (
+          <select
+            autoFocus={opts?.autoFocus}
+            value={val === true || val === 'true' ? 'true' : val === false || val === 'false' ? 'false' : ''}
+            onChange={(e) => updateFilterValue(boundFilter.key, e.target.value)}
+            style={inputStyle}
+          >
+            <option value="">All</option>
+            <option value="true">Yes</option>
+            <option value="false">No</option>
+          </select>
+        );
+      }
+
+      if (fType === 'DATE_RANGE') {
+        const range = (val && typeof val === 'object' && !Array.isArray(val) ? val : {}) as { from?: string; to?: string };
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                type="date"
+                aria-label={`${boundFilter.label} from`}
+                value={range.from || ''}
+                onChange={(e) => updateFilterValue(boundFilter.key, { ...range, from: e.target.value || undefined })}
+                style={{ ...inputStyle, flex: 1, fontSize: '0.72rem' }}
+              />
+              <input
+                type="date"
+                aria-label={`${boundFilter.label} to`}
+                value={range.to || ''}
+                onChange={(e) => updateFilterValue(boundFilter.key, { ...range, to: e.target.value || undefined })}
+                style={{ ...inputStyle, flex: 1, fontSize: '0.72rem' }}
+              />
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <input
+          autoFocus={opts?.autoFocus}
+          type="text"
+          placeholder={opts?.placeholder || boundFilter.placeholder || `Filter by ${boundFilter.label}…`}
+          value={String(val || '')}
+          onChange={(e) => updateFilterValue(boundFilter.key, e.target.value)}
+          style={inputStyle}
+        />
+      );
+    },
+    [effectiveFilters, updateFilterValue]
+  );
+
+  const isServerPaginated = isResponseObject && Boolean(onPageChange);
+  const shouldClientSearch = clientSide === true || !isResponseObject || (!onSearchChange && !onSearch);
+  const shouldClientFilter = clientSide === true || !isResponseObject || !onFilterChange;
+  const shouldClientSort = clientSide === true || !isResponseObject || !onSortChange;
+  const shouldClientPaginate = clientSide === true || !isResponseObject || !onPageChange;
+
+  // Processed Content with mode-aware Search, Multi-Column Filtering, and Sorting
   const processedContent = useMemo(() => {
     let list = Array.isArray(normalizedData.content) ? [...normalizedData.content] : [];
 
-    // 1. Search Filter (matches search against row properties & foreign object fields)
-    if (activeSearch && activeSearch.trim()) {
+    // 1. Search Filter (only client-side when not server-handled)
+    if (shouldClientSearch && activeSearch && activeSearch.trim()) {
       const q = activeSearch.trim().toLowerCase();
       list = list.filter((row: any) => {
         if (!row || typeof row !== 'object') return false;
@@ -520,8 +833,8 @@ export function DynamicTable<T = any>({
       });
     }
 
-    // 2. Filter Drawer & Multi-Column Filters
-    if (activeFilterEntries.length > 0) {
+    // 2. Filter Drawer & Multi-Column Filters (only client-side when not server-handled)
+    if (shouldClientFilter && activeFilterEntries.length > 0) {
       list = list.filter((row: any) => {
         return activeFilterEntries.every(([filterKey, filterVal]) => {
           const fltDef = effectiveFilterDefs.find((f) => f.key === filterKey || f.columnKey === filterKey);
@@ -534,6 +847,28 @@ export function DynamicTable<T = any>({
           if (rowVal === undefined || rowVal === null) return false;
 
           const filterType = fltDef?.type || (typeof filterVal === 'string' && filterVal.length > 0 ? 'SEARCH' : 'SELECT');
+
+          // DATE_RANGE object filter ({ from?: string; to?: string })
+          if (filterType === 'DATE_RANGE' && typeof filterVal === 'object' && !Array.isArray(filterVal)) {
+            const { from, to } = filterVal as { from?: string; to?: string };
+            const rowTime = new Date(rowVal as string | number).getTime();
+            if (isNaN(rowTime)) return false;
+            if (from) {
+              const fromTime = new Date(from).setHours(0, 0, 0, 0);
+              if (rowTime < fromTime) return false;
+            }
+            if (to) {
+              const toTime = new Date(to).setHours(23, 59, 59, 999);
+              if (rowTime > toTime) return false;
+            }
+            return true;
+          }
+
+          // BOOLEAN filter
+          if (filterType === 'BOOLEAN') {
+            return String(Boolean(rowVal)).toLowerCase() === String(filterVal).toLowerCase();
+          }
+
           const strFilter = String(filterVal).trim().toLowerCase();
 
           // Array row value (e.g. roles, surfaces)
@@ -573,8 +908,8 @@ export function DynamicTable<T = any>({
       });
     }
 
-    // 3. Sorting
-    if (activeSortBy) {
+    // 3. Sorting (only client-side when not server-handled)
+    if (shouldClientSort && activeSortBy) {
       const col = columns.find((c) => c.key === activeSortBy);
       list.sort((a: any, b: any) => {
         let valA = typeof (col as any)?.accessor === 'function' ? (col as any).accessor(a) : a[activeSortBy];
@@ -604,7 +939,25 @@ export function DynamicTable<T = any>({
     }
 
     return list;
-  }, [normalizedData.content, activeSearch, effectiveFilters, activeSortBy, activeSortDir, columns]);
+  }, [normalizedData.content, activeSearch, effectiveFilters, activeFilterEntries, activeSortBy, activeSortDir, columns, shouldClientSearch, shouldClientFilter, shouldClientSort, effectiveFilterDefs, getCellValue]);
+
+  const effectivePageSize = onRowsPerPageChange ? normalizedData.pageSize : internalPageSize;
+  const effectiveTotalElements = isServerPaginated ? normalizedData.totalElements : processedContent.length;
+  const effectiveTotalPages = isServerPaginated
+    ? Math.max(1, normalizedData.totalPages)
+    : Math.max(1, Math.ceil(effectiveTotalElements / Math.max(1, effectivePageSize)));
+  const effectivePageNumber = isServerPaginated
+    ? normalizedData.pageNumber
+    : Math.min(internalPage, effectiveTotalPages - 1);
+  const effectiveLast = isServerPaginated
+    ? normalizedData.last
+    : effectivePageNumber >= effectiveTotalPages - 1;
+
+  const paginatedContent = useMemo(() => {
+    if (!shouldClientPaginate) return processedContent;
+    const start = effectivePageNumber * effectivePageSize;
+    return processedContent.slice(start, start + effectivePageSize);
+  }, [shouldClientPaginate, processedContent, effectivePageNumber, effectivePageSize]);
 
   // Dynamic Kanban Stages
   const kanbanStages: KanbanStageDef[] = useMemo(() => {
@@ -641,6 +994,18 @@ export function DynamicTable<T = any>({
     }
     return ['table', 'kanban', 'cards'];
   }, [propAvailableViews]);
+
+  useEffect(() => {
+    if (
+      autoMobileCards &&
+      controlledViewMode === undefined &&
+      !userToggledViewRef.current &&
+      isNarrowViewport &&
+      availableViews.includes('cards')
+    ) {
+      setInternalViewMode('cards');
+    }
+  }, [autoMobileCards, controlledViewMode, isNarrowViewport, availableViews]);
 
   // Drag and drop state for Kanban
   const [draggedItem, setDraggedItem] = useState<T | null>(null);
@@ -1016,7 +1381,7 @@ export function DynamicTable<T = any>({
           ? { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', ...(timeZone ? { timeZone } : {}) }
           : { day: '2-digit', month: 'short', year: 'numeric', ...(timeZone ? { timeZone } : {}) };
         return (
-          <span style={{ fontSize: '0.78rem', color: '#475569' }}>
+          <span style={{ fontSize: '0.78rem', color: 'var(--text-muted, #475569)', whiteSpace: 'nowrap' }}>
             {d.toLocaleDateString('en-IN', opts)}
           </span>
         );
@@ -1073,24 +1438,39 @@ export function DynamicTable<T = any>({
 
   return (
     <div
-      className="sdui-dynamic-table-root"
-      style={{
-        width: '100%',
-        boxSizing: 'border-box',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 12,
-        fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-      }}
+      className={`sdui-dynamic-table-root${isFullPage ? ' sdui-dt-fullpage' : ''}`}
+      style={
+        isFullPage
+          ? {
+              position: 'fixed',
+              inset: 0,
+              zIndex: 1300,
+              background: 'var(--bg-app, #F8FAFC)',
+              padding: 20,
+              overflowY: 'auto',
+              boxSizing: 'border-box',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+            }
+          : {
+              width: '100%',
+              boxSizing: 'border-box',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+            }
+      }
     >
       {/* ── 1. Top Header Toolbar ── */}
       <div
         className="sdui-dt-header"
         style={{
           display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
+          flexDirection: 'column',
+          alignItems: 'stretch',
           gap: 12,
           padding: '14px 18px',
           background: 'var(--surface-card, #FFFFFF)',
@@ -1099,60 +1479,116 @@ export function DynamicTable<T = any>({
           boxShadow: '0 1px 3px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.02)',
         }}
       >
-        <div style={{ minWidth: 200 }}>
-          {title && (
-            <h2 style={{ margin: 0, fontSize: '1.18rem', fontWeight: 800, color: 'var(--text-main, #0F172A)', letterSpacing: '-0.02em' }}>
-              {title}
-            </h2>
-          )}
-          {subtitle && (
-            <div style={{ marginTop: 3, fontSize: '0.78rem', color: 'var(--text-muted, #64748B)', fontWeight: 500 }}>
-              {subtitle}
-              {processedContent.length > 0 && (
-                <span> · <strong style={{ color: 'var(--color-primary, #6366F1)' }}>{processedContent.length.toLocaleString()}</strong> records</span>
+        {(title || subtitle || extraHeaderActions || tableActions) && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <div style={{ minWidth: 200, flex: '1 1 240px' }}>
+              {title && (
+                <h2 style={{ margin: 0, fontSize: '1.14rem', fontWeight: 800, color: 'var(--text-main, #0F172A)', letterSpacing: '-0.02em' }}>
+                  {title}
+                </h2>
               )}
-              {exportNotice && (
-                <span
-                  style={{
-                    marginLeft: 8,
-                    padding: '2px 8px',
-                    borderRadius: 6,
-                    backgroundColor: '#EFF6FF',
-                    color: '#1D4ED8',
-                    fontSize: '0.72rem',
-                    fontWeight: 600,
-                    border: '1px solid #BFDBFE',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                  }}
-                >
-                  <span>✓</span>
-                  <span>{exportNotice}</span>
-                </span>
+              {(subtitle || effectiveTotalElements > 0 || exportNotice) && (
+                <div style={{ marginTop: 3, fontSize: '0.78rem', color: 'var(--text-muted, #64748B)', fontWeight: 500 }}>
+                  {subtitle}
+                  {effectiveTotalElements > 0 && (
+                    <span>{subtitle ? ' · ' : ''}<strong style={{ color: 'var(--color-primary, #6366F1)' }}>{effectiveTotalElements.toLocaleString()}</strong> records</span>
+                  )}
+                  {exportNotice && (
+                    <span
+                      style={{
+                        marginLeft: 8,
+                        padding: '2px 8px',
+                        borderRadius: 6,
+                        backgroundColor: '#EFF6FF',
+                        color: '#1D4ED8',
+                        fontSize: '0.72rem',
+                        fontWeight: 600,
+                        border: '1px solid #BFDBFE',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                      }}
+                    >
+                      <span>✓</span>
+                      <span>{exportNotice}</span>
+                    </span>
+                  )}
+                </div>
               )}
             </div>
-          )}
-        </div>
 
-        {/* Toolbar Controls */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginLeft: 'auto' }}>
+            {(extraHeaderActions || tableActions) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {extraHeaderActions}
+                {tableActions && (
+                  Array.isArray(tableActions) ? (
+                    tableActions.map((act: any, idx: number) => {
+                      if (React.isValidElement(act)) {
+                        return React.cloneElement(act, { key: (act as any).key || idx });
+                      }
+                      if (act && typeof act === 'object') {
+                        const isContained = act.variant === 'contained' || !act.variant;
+                        return (
+                          <button
+                            key={act.id || act.label || idx}
+                            type="button"
+                            onClick={act.onClick}
+                            disabled={act.disabled}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              padding: '7px 14px',
+                              borderRadius: 10,
+                              border: isContained ? 'none' : '1px solid var(--border-strong, #CBD5E1)',
+                              backgroundColor: isContained ? 'var(--color-primary, #6366F1)' : 'var(--surface-card, #FFFFFF)',
+                              color: isContained ? '#FFFFFF' : 'var(--text-main, #334155)',
+                              fontWeight: 700,
+                              fontSize: '0.8rem',
+                              cursor: act.disabled ? 'not-allowed' : 'pointer',
+                              opacity: act.disabled ? 0.6 : 1,
+                              transition: 'all 0.15s ease',
+                              whiteSpace: 'nowrap',
+                              ...act.style,
+                            }}
+                          >
+                            {act.icon && <span style={{ display: 'inline-flex', alignItems: 'center' }}>{act.icon}</span>}
+                            <span>{act.label}</span>
+                          </button>
+                        );
+                      }
+                      return null;
+                    })
+                  ) : (
+                    tableActions
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Toolbar Controls Row */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', paddingTop: (title || subtitle || extraHeaderActions || tableActions) ? 10 : 0, borderTop: (title || subtitle || extraHeaderActions || tableActions) ? '1px solid var(--border-subtle, #F1F5F9)' : 'none' }}>
           {/* Search Box */}
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
-              background: 'var(--surface-subtle, #F8FAFC)',
-              border: '1px solid var(--border-subtle, #E2E8F0)',
+              background: 'var(--surface-card, #FFFFFF)',
+              border: '1px solid var(--border-strong, #CBD5E1)',
               borderRadius: 10,
-              padding: '4px 10px',
-              gap: 6,
-              minWidth: 180,
+              padding: '6px 12px',
+              gap: 8,
+              minWidth: 220,
+              flex: '1 1 240px',
+              maxWidth: 340,
             }}
           >
-            <span style={{ fontSize: '0.82rem', color: '#94A3B8' }}>🔍</span>
+            <span style={{ fontSize: '0.82rem', color: 'var(--text-muted, #94A3B8)' }}>🔍</span>
             <input
               type="text"
+              className="sdui-dt-input"
               placeholder="Search records…"
               value={activeSearch}
               onChange={(e) => handleSearchInput(e.target.value)}
@@ -1160,8 +1596,11 @@ export function DynamicTable<T = any>({
                 border: 'none',
                 background: 'transparent',
                 outline: 'none',
-                fontSize: '0.8rem',
-                color: '#0F172A',
+                padding: 0,
+                margin: 0,
+                boxShadow: 'none',
+                fontSize: '0.82rem',
+                color: 'var(--text-main, #0F172A)',
                 width: '100%',
               }}
             />
@@ -1173,7 +1612,7 @@ export function DynamicTable<T = any>({
                   border: 'none',
                   background: 'transparent',
                   cursor: 'pointer',
-                  color: '#94A3B8',
+                  color: 'var(--text-muted, #94A3B8)',
                   fontSize: '0.82rem',
                   padding: 0,
                 }}
@@ -1182,6 +1621,8 @@ export function DynamicTable<T = any>({
               </button>
             )}
           </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginLeft: 'auto' }}>
 
           {/* Segmented View Switcher */}
           {availableViews.length > 1 && (
@@ -1486,6 +1927,60 @@ export function DynamicTable<T = any>({
             </div>
           )}
 
+          {/* Sort Picker for Cards / Kanban views */}
+          {activeView !== 'table' && columns.some((c) => c.sortable !== false) && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <select
+                aria-label="Sort records by"
+                value={activeSortBy || ''}
+                onChange={(e) => {
+                  const nextKey = e.target.value;
+                  if (!nextKey) return;
+                  setInternalSortBy(nextKey);
+                  onSortChange?.(nextKey, activeSortDir);
+                }}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: 10,
+                  border: '1px solid var(--border-subtle, #E2E8F0)',
+                  background: 'var(--surface-card, #FFFFFF)',
+                  color: 'var(--text-main, #0F172A)',
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                <option value="">Sort by…</option>
+                {columns
+                  .filter((c) => c.sortable !== false)
+                  .map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.label || (c as any).header || c.key}
+                    </option>
+                  ))}
+              </select>
+              {activeSortBy && (
+                <button
+                  type="button"
+                  title="Toggle sort direction"
+                  onClick={() => handleSort(activeSortBy)}
+                  style={{
+                    padding: '6px 9px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border-subtle, #E2E8F0)',
+                    background: 'var(--surface-card, #FFFFFF)',
+                    color: 'var(--color-primary, #6366F1)',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {activeSortDir === 'desc' ? '▼' : '▲'}
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Filters & Columns Drawer Button */}
           <button
             type="button"
@@ -1522,226 +2017,199 @@ export function DynamicTable<T = any>({
             )}
           </button>
 
-          {extraHeaderActions}
-          {tableActions && (
-            Array.isArray(tableActions) ? (
-              tableActions.map((act: any, idx: number) => {
-                if (React.isValidElement(act)) {
-                  return React.cloneElement(act, { key: (act as any).key || idx });
-                }
-                if (act && typeof act === 'object') {
-                  const isContained = act.variant === 'contained' || !act.variant;
-                  return (
-                    <button
-                      key={act.id || act.label || idx}
-                      type="button"
-                      onClick={act.onClick}
-                      disabled={act.disabled}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '6px 14px',
-                        borderRadius: 10,
-                        border: isContained ? 'none' : '1px solid var(--border-subtle, #CBD5E1)',
-                        backgroundColor: isContained ? 'var(--color-primary, #6366F1)' : 'var(--surface-card, #FFFFFF)',
-                        color: isContained ? '#FFFFFF' : '#334155',
-                        fontWeight: 700,
-                        fontSize: '0.8rem',
-                        cursor: act.disabled ? 'not-allowed' : 'pointer',
-                        opacity: act.disabled ? 0.6 : 1,
-                        transition: 'all 0.15s ease',
-                        whiteSpace: 'nowrap',
-                        ...act.style,
-                      }}
-                    >
-                      {act.icon && <span style={{ display: 'inline-flex', alignItems: 'center' }}>{act.icon}</span>}
-                      <span>{act.label}</span>
-                    </button>
-                  );
-                }
-                return null;
-              })
-            ) : (
-              tableActions
-            )
+          {enableFullPage && (
+            <button
+              type="button"
+              onClick={() => setIsFullPage((prev) => !prev)}
+              title={isFullPage ? 'Exit Full Page (Esc)' : 'Expand to Full Page'}
+              aria-label={isFullPage ? 'Exit Full Page' : 'Full Page'}
+              style={{
+                padding: '6px 12px',
+                borderRadius: 10,
+                border: `1px solid ${isFullPage ? 'var(--color-primary, #6366F1)' : 'var(--border-subtle, #E2E8F0)'}`,
+                background: isFullPage ? 'rgba(99, 102, 241, 0.08)' : 'var(--surface-card, #FFFFFF)',
+                color: isFullPage ? 'var(--color-primary, #6366F1)' : 'var(--text-main, #0F172A)',
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+              }}
+            >
+              <span>{isFullPage ? '✕' : '⛶'}</span>
+              <span>{isFullPage ? 'Exit Full Page' : 'Full Page'}</span>
+            </button>
           )}
+          </div>
         </div>
       </div>
 
-      {/* ── Slide-Out Filters & Columns Drawer ── */}
-      {filterDrawerOpen && (
-        <div
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            backgroundColor: 'rgba(15, 23, 42, 0.3)',
-            backdropFilter: 'blur(3px)',
-            zIndex: 9999,
-            display: 'flex',
-            justifyContent: 'flex-end',
-          }}
-          onClick={() => setFilterDrawerOpen(false)}
-        >
+      {/* ── Slide-Out Filters & Columns Drawer (Portaled above navbar & floating widgets) ── */}
+      {filterDrawerOpen && (() => {
+        const colKeys = new Set(columns.map((c) => c.key));
+        const standaloneFilters = effectiveFilterDefs.filter(
+          (f) => !colKeys.has(f.columnKey || f.key) &&
+            (!filterDrawerSearch || (f.label || f.key).toLowerCase().includes(filterDrawerSearch.toLowerCase()))
+        );
+        const drawerNode = (
           <div
             style={{
-              width: 380,
-              maxWidth: '90vw',
-              height: '100%',
-              backgroundColor: '#FFFFFF',
-              boxShadow: '-8px 0 32px rgba(15, 23, 42, 0.16)',
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              backgroundColor: 'rgba(15, 23, 42, 0.35)',
+              backdropFilter: 'blur(3px)',
+              zIndex: 100000,
               display: 'flex',
-              flexDirection: 'column',
-              boxSizing: 'border-box',
+              justifyContent: 'flex-end',
             }}
-            onClick={(e) => e.stopPropagation()}
+            onClick={() => setFilterDrawerOpen(false)}
           >
-            {/* Drawer Header */}
             <div
               style={{
-                padding: '16px 20px',
-                borderBottom: '1px solid #E2E8F0',
+                width: 400,
+                maxWidth: '92vw',
+                height: '100%',
+                backgroundColor: 'var(--surface-card, #FFFFFF)',
+                color: 'var(--text-main, #0F172A)',
+                boxShadow: '-8px 0 32px rgba(15, 23, 42, 0.18)',
                 display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
+                flexDirection: 'column',
+                boxSizing: 'border-box',
               }}
+              onClick={(e) => e.stopPropagation()}
             >
-              <div>
-                <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 800, color: '#0F172A' }}>Filters & Columns</h3>
-                <div style={{ fontSize: '0.74rem', color: '#64748B', marginTop: 2 }}>
-                  {visibleColumns.length} of {columns.length} columns visible
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setFilterDrawerOpen(false)}
+              {/* Drawer Header */}
+              <div
                 style={{
-                  border: 'none',
-                  background: 'transparent',
-                  cursor: 'pointer',
-                  fontSize: '1.2rem',
-                  color: '#64748B',
+                  padding: '16px 20px',
+                  borderBottom: '1px solid var(--border-subtle, #E2E8F0)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
                 }}
               >
-                ✕
-              </button>
-            </div>
-
-            {/* Drawer Search */}
-            <div style={{ padding: '12px 20px', borderBottom: '1px solid #E2E8F0' }}>
-              <input
-                type="text"
-                placeholder="Find a column or filter…"
-                value={filterDrawerSearch}
-                onChange={(e) => setFilterDrawerSearch(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  borderRadius: 8,
-                  border: '1px solid #CBD5E1',
-                  fontSize: '0.8rem',
-                  outline: 'none',
-                  boxSizing: 'border-box',
-                }}
-              />
-            </div>
-
-            {/* Column Visibility & Filters List */}
-            <div style={{ padding: '16px 20px', flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#94A3B8', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-                Columns & Active Dimensions
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 800, color: 'var(--text-main, #0F172A)' }}>Filters & Columns</h3>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted, #64748B)', marginTop: 2 }}>
+                    {visibleColumns.length} of {columns.length} columns visible{activeFiltersCount > 0 ? ` · ${activeFiltersCount} active` : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close Filters & Columns"
+                  onClick={() => setFilterDrawerOpen(false)}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    cursor: 'pointer',
+                    fontSize: '1.2rem',
+                    color: 'var(--text-muted, #64748B)',
+                  }}
+                >
+                  ✕
+                </button>
               </div>
 
-              {columns
-                .filter((c) => !filterDrawerSearch || (c.label || (c as any).header || c.key).toLowerCase().includes(filterDrawerSearch.toLowerCase()))
-                .map((col) => {
-                  const isVisible = !hiddenColumns.has(col.key);
-                  const boundFilter = effectiveFilterDefs.find((f) => f.key === col.key || f.columnKey === col.key);
+              {/* Drawer Search */}
+              <div style={{ padding: '12px 20px', borderBottom: '1px solid var(--border-subtle, #E2E8F0)' }}>
+                <input
+                  type="text"
+                  placeholder="Find a column or filter…"
+                  value={filterDrawerSearch}
+                  onChange={(e) => setFilterDrawerSearch(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '8px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-strong, #CBD5E1)',
+                    backgroundColor: 'var(--surface-card, #FFFFFF)',
+                    color: 'var(--text-main, #0F172A)',
+                    fontSize: '0.8rem',
+                    outline: 'none',
+                    boxSizing: 'border-box',
+                  }}
+                />
+              </div>
 
-                  return (
-                    <div
-                      key={col.key}
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 10,
-                        border: '1px solid #E2E8F0',
-                        backgroundColor: isVisible ? '#FFFFFF' : '#F8FAFC',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: '0.82rem', fontWeight: 700, color: isVisible ? '#0F172A' : '#94A3B8' }}>
-                          <input
-                            type="checkbox"
-                            checked={isVisible}
-                            onChange={() => toggleColumnVisibility(col.key)}
-                            style={{ cursor: 'pointer' }}
-                          />
-                          <span>{col.label}</span>
-                        </label>
-                        <span style={{ fontSize: '0.68rem', fontWeight: 600, color: '#94A3B8', textTransform: 'uppercase' }}>
-                          {col.type || 'text'}
-                        </span>
-                      </div>
-
-                      {/* Filter input if column is filterable */}
-                      {boundFilter && isVisible && (
-                        <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #E2E8F0' }}>
-                          {boundFilter.type === 'SELECT' ? (
-                            <select
-                              value={String(effectiveFilters[boundFilter.key] || '')}
-                              onChange={(e) => {
-                                const next = { ...effectiveFilters, [boundFilter.key]: e.target.value };
-                                if (!e.target.value) delete next[boundFilter.key];
-                                setInternalFilters(next);
-                                onFilterChange?.(next);
-                              }}
-                              style={{
-                                width: '100%',
-                                padding: '6px 8px',
-                                borderRadius: 6,
-                                border: '1px solid #CBD5E1',
-                                fontSize: '0.78rem',
-                                color: '#0F172A',
-                                backgroundColor: '#FFFFFF',
-                              }}
-                            >
-                              <option value="">All {boundFilter.label}</option>
-                              {(boundFilter.options || []).map((opt) => (
-                                <option key={String(opt.value)} value={String(opt.value)}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              type="text"
-                              placeholder={`Filter by ${boundFilter.label}…`}
-                              value={String(effectiveFilters[boundFilter.key] || '')}
-                              onChange={(e) => {
-                                const next = { ...effectiveFilters, [boundFilter.key]: e.target.value };
-                                if (!e.target.value) delete next[boundFilter.key];
-                                setInternalFilters(next);
-                                onFilterChange?.(next);
-                              }}
-                              style={{
-                                width: '100%',
-                                padding: '6px 8px',
-                                borderRadius: 6,
-                                border: '1px solid #CBD5E1',
-                                fontSize: '0.78rem',
-                                boxSizing: 'border-box',
-                              }}
-                            />
-                          )}
-                        </div>
-                      )}
+              {/* Unified Columns & Dynamic Filters List */}
+              <div style={{ padding: '16px 20px', flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {standaloneFilters.length > 0 && (
+                  <>
+                    <div style={{ fontSize: '0.7rem', fontWeight: 800, color: 'var(--text-muted, #94A3B8)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+                      Global Filters
                     </div>
-                  );
-                })}
-            </div>
+                    {standaloneFilters.map((flt) => (
+                      <div
+                        key={flt.key}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-subtle, #E2E8F0)',
+                          backgroundColor: 'var(--surface-card, #FFFFFF)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                          <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-main, #0F172A)' }}>
+                            {flt.label || flt.key}
+                          </span>
+                          <span style={{ fontSize: '0.66rem', fontWeight: 600, color: 'var(--text-muted, #94A3B8)', textTransform: 'uppercase' }}>
+                            {flt.type}
+                          </span>
+                        </div>
+                        {renderFilterControl(flt)}
+                      </div>
+                    ))}
+                  </>
+                )}
+
+                <div style={{ fontSize: '0.7rem', fontWeight: 800, color: 'var(--text-muted, #94A3B8)', letterSpacing: '0.06em', textTransform: 'uppercase', marginTop: standaloneFilters.length > 0 ? 6 : 0 }}>
+                  Columns & Active Dimensions
+                </div>
+
+                {columns
+                  .filter((c) => !filterDrawerSearch || (c.label || (c as any).header || c.key).toLowerCase().includes(filterDrawerSearch.toLowerCase()))
+                  .map((col) => {
+                    const isVisible = !hiddenColumns.has(col.key);
+                    const boundFilter = effectiveFilterDefs.find((f) => f.key === col.key || f.columnKey === col.key);
+
+                    return (
+                      <div
+                        key={col.key}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-subtle, #E2E8F0)',
+                          backgroundColor: isVisible ? 'var(--surface-card, #FFFFFF)' : 'var(--surface-subtle, #F8FAFC)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: '0.82rem', fontWeight: 700, color: isVisible ? 'var(--text-main, #0F172A)' : 'var(--text-muted, #94A3B8)' }}>
+                            <input
+                              type="checkbox"
+                              checked={isVisible}
+                              onChange={() => toggleColumnVisibility(col.key)}
+                              style={{ cursor: 'pointer' }}
+                            />
+                            <span>{col.label || (col as any).header || col.key}</span>
+                          </label>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 600, color: 'var(--text-muted, #94A3B8)', textTransform: 'uppercase' }}>
+                            {col.type || 'text'}
+                          </span>
+                        </div>
+
+                        {boundFilter && isVisible && (
+                          <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed var(--border-subtle, #E2E8F0)' }}>
+                            {renderFilterControl(boundFilter)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
 
             {/* Drawer Footer */}
             <div
@@ -1754,24 +2222,50 @@ export function DynamicTable<T = any>({
                 backgroundColor: '#F8FAFC',
               }}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setInternalFilters({});
-                  setHiddenColumns(new Set());
-                  onFilterChange?.({});
-                }}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: '#EF4444',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                }}
-              >
-                Clear all filters
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInternalFilters({});
+                    setHiddenColumns(new Set());
+                    onFilterChange?.({});
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: '#EF4444',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Clear all filters
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setColumnWidths({});
+                    setHiddenColumns(new Set());
+                    if (storageKey && typeof window !== 'undefined') {
+                      try {
+                        window.localStorage.removeItem(storageKey);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--text-muted, #64748B)',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Reset layout
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setFilterDrawerOpen(false)}
@@ -1791,7 +2285,9 @@ export function DynamicTable<T = any>({
             </div>
           </div>
         </div>
-      )}
+        );
+        return typeof document !== 'undefined' ? createPortal(drawerNode, document.body) : drawerNode;
+      })()}
 
       {/* ── 2. Error Display ── */}
       {error && (
@@ -1832,7 +2328,15 @@ export function DynamicTable<T = any>({
             const colDef = columns.find((c) => c.key === key);
             const fltDef = effectiveFilterDefs.find((f) => f.key === key || f.columnKey === key);
             const label = fltDef?.label || colDef?.label || (colDef as any)?.header || key;
-            const displayVal = String(val);
+            let displayVal = String(val);
+            if (Array.isArray(val)) {
+              displayVal = val.join(', ');
+            } else if (val && typeof val === 'object') {
+              const obj = val as { from?: string; to?: string };
+              if ('from' in obj || 'to' in obj) {
+                displayVal = `${obj.from || '…'} → ${obj.to || '…'}`;
+              }
+            }
 
             return (
               <span
@@ -1911,7 +2415,15 @@ export function DynamicTable<T = any>({
             boxShadow: '0 1px 3px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.02)',
           }}
         >
-          <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
+          <table
+            style={{
+              width: '100%',
+              borderCollapse: 'collapse',
+              textAlign: 'left',
+              fontSize: '0.82rem',
+              tableLayout: Object.keys(columnWidths).length > 0 ? 'fixed' : 'auto',
+            }}
+          >
             <thead>
               <tr style={{ background: 'var(--surface-subtle, #F8FAFC)', borderBottom: '1px solid var(--border-subtle, #E2E8F0)' }}>
                 {visibleColumns.map((col) => {
@@ -1919,7 +2431,7 @@ export function DynamicTable<T = any>({
                   const sortDir = activeSortDir?.toLowerCase();
                   const boundFilter = effectiveFilterDefs.find((f) => f.key === col.key || f.columnKey === col.key);
                   const filterVal = boundFilter ? effectiveFilters[boundFilter.key] : undefined;
-                  const isFilterActive = filterVal !== undefined && filterVal !== null && filterVal !== '' && filterVal !== 'ALL' && filterVal !== 'all';
+                  const isFilterActive = isFilterValueActive(filterVal);
                   const isPopoverOpen = activeHeaderFilterCol === col.key;
 
                   return (
@@ -1927,15 +2439,19 @@ export function DynamicTable<T = any>({
                       key={col.key}
                       style={{
                         position: 'relative',
+                        width: columnWidths[col.key] || col.width || undefined,
+                        minWidth: columnWidths[col.key] ? undefined : 90,
                         padding: compact ? '8px 12px' : '12px 16px',
                         fontWeight: 700,
-                        color: isFilterActive ? 'var(--color-primary, #6366F1)' : '#475569',
+                        color: isFilterActive ? 'var(--color-primary, #6366F1)' : 'var(--text-muted, #475569)',
                         fontSize: '0.74rem',
                         letterSpacing: '0.04em',
                         textTransform: 'uppercase',
                         textAlign: col.align || 'left',
                         userSelect: 'none',
                         whiteSpace: 'nowrap',
+                        overflow: columnWidths[col.key] ? 'hidden' : undefined,
+                        textOverflow: columnWidths[col.key] ? 'ellipsis' : undefined,
                       }}
                     >
                       <div
@@ -1972,6 +2488,13 @@ export function DynamicTable<T = any>({
                             title={isFilterActive ? `Filtered by: ${filterVal} (Click to change)` : `Filter by ${col.label || col.key}`}
                             onClick={(e) => {
                               e.stopPropagation();
+                              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                              setHeaderFilterAnchor({
+                                top: rect.bottom + 4,
+                                left: rect.left,
+                                right: typeof window !== 'undefined' ? window.innerWidth - rect.right : 0,
+                                alignRight: col.align === 'right' || (typeof window !== 'undefined' && rect.left > window.innerWidth - 260),
+                              });
                               setActiveHeaderFilterCol((prev) => (prev === col.key ? null : col.key));
                             }}
                             style={{
@@ -2004,23 +2527,25 @@ export function DynamicTable<T = any>({
                         )}
                       </div>
 
-                      {/* Column Header Floating Filter Dropdown */}
+                      {/* Column Header Floating Filter Dropdown (fixed positioning avoids overflowX clipping) */}
                       {isPopoverOpen && boundFilter && (
                         <div
                           ref={headerFilterPopoverRef}
                           onClick={(e) => e.stopPropagation()}
                           style={{
-                            position: 'absolute',
-                            top: 'calc(100% + 4px)',
-                            left: col.align === 'right' ? 'auto' : 8,
-                            right: col.align === 'right' ? 8 : 'auto',
-                            minWidth: 220,
-                            backgroundColor: '#FFFFFF',
+                            position: 'fixed',
+                            top: headerFilterAnchor ? Math.min(headerFilterAnchor.top, (typeof window !== 'undefined' ? window.innerHeight - 280 : 500)) : 80,
+                            left: headerFilterAnchor && !headerFilterAnchor.alignRight ? Math.max(8, headerFilterAnchor.left) : 'auto',
+                            right: headerFilterAnchor && headerFilterAnchor.alignRight ? Math.max(8, headerFilterAnchor.right) : 'auto',
+                            minWidth: 230,
+                            maxWidth: 300,
+                            backgroundColor: 'var(--surface-card, #FFFFFF)',
+                            color: 'var(--text-main, #0F172A)',
                             borderRadius: 12,
                             padding: '12px 14px',
-                            boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.18), 0 8px 10px -6px rgba(15, 23, 42, 0.12)',
-                            border: '1px solid #CBD5E1',
-                            zIndex: 1100,
+                            boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.22), 0 8px 10px -6px rgba(15, 23, 42, 0.14)',
+                            border: '1px solid var(--border-strong, #CBD5E1)',
+                            zIndex: 1400,
                             textTransform: 'none',
                             fontWeight: 'normal',
                           }}
@@ -2054,60 +2579,11 @@ export function DynamicTable<T = any>({
                             )}
                           </div>
 
-                          {boundFilter.type === 'SELECT' ? (
-                            <select
-                              autoFocus
-                              value={String(effectiveFilters[boundFilter.key] || '')}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                const next = { ...effectiveFilters, [boundFilter.key]: val };
-                                if (!val || val === 'ALL' || val === 'all') delete next[boundFilter.key];
-                                setInternalFilters(next);
-                                onFilterChange?.(next);
-                              }}
-                              style={{
-                                width: '100%',
-                                padding: '7px 10px',
-                                borderRadius: 8,
-                                border: '1px solid #CBD5E1',
-                                fontSize: '0.8rem',
-                                color: '#0F172A',
-                                backgroundColor: '#FFFFFF',
-                                outline: 'none',
-                                boxSizing: 'border-box',
-                              }}
-                            >
-                              <option value="">All ({col.label || (col as any).header || col.key})</option>
-                              {(boundFilter.options || []).map((opt) => (
-                                <option key={String(opt.value)} value={String(opt.value)}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              autoFocus
-                              type="text"
-                              placeholder={boundFilter.placeholder || `Filter by ${col.label || col.key}…`}
-                              value={String(effectiveFilters[boundFilter.key] || '')}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                const next = { ...effectiveFilters, [boundFilter.key]: val };
-                                if (!val) delete next[boundFilter.key];
-                                setInternalFilters(next);
-                                onFilterChange?.(next);
-                              }}
-                              style={{
-                                width: '100%',
-                                padding: '7px 10px',
-                                borderRadius: 8,
-                                border: '1px solid #CBD5E1',
-                                fontSize: '0.8rem',
-                                outline: 'none',
-                                boxSizing: 'border-box',
-                              }}
-                            />
-                          )}
+                          {renderFilterControl(boundFilter, {
+                            autoFocus: true,
+                            placeholder: boundFilter.placeholder || `Filter by ${col.label || (col as any).header || col.key}…`,
+                            allLabel: `All (${col.label || (col as any).header || col.key})`,
+                          })}
 
                           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10, gap: 6 }}>
                             <button
@@ -2129,19 +2605,47 @@ export function DynamicTable<T = any>({
                           </div>
                         </div>
                       )}
+                      {/* Column Resize Handle */}
+                      {enableColumnResize && (
+                        <span
+                          role="separator"
+                          aria-orientation="vertical"
+                          title="Drag to resize column (double-click to reset)"
+                          onMouseDown={(e) => startColumnResize(col.key, e)}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            resetColumnWidth(col.key);
+                          }}
+                          style={{
+                            position: 'absolute',
+                            top: 6,
+                            right: 0,
+                            bottom: 6,
+                            width: 6,
+                            cursor: 'col-resize',
+                            borderRight: columnWidths[col.key] ? '2px solid var(--color-primary, #6366F1)' : '2px solid transparent',
+                          }}
+                        />
+                      )}
                     </th>
                   );
                 })}
                 {Boolean(actions || rowActions) && (
                   <th
                     style={{
-                      padding: compact ? '8px 12px' : '12px 16px',
+                      position: 'sticky',
+                      right: 0,
+                      zIndex: 2,
+                      backgroundColor: 'var(--surface-subtle, #F8FAFC)',
+                      boxShadow: '-6px 0 12px -4px rgba(15, 23, 42, 0.06)',
+                      padding: compact ? '8px 12px' : '11px 14px',
                       fontWeight: 800,
-                      color: '#475569',
-                      fontSize: '0.74rem',
+                      color: 'var(--text-muted, #475569)',
+                      fontSize: '0.72rem',
                       letterSpacing: '0.04em',
                       textTransform: 'uppercase',
                       textAlign: 'right',
+                      whiteSpace: 'nowrap',
                     }}
                   >
                     Actions
@@ -2157,16 +2661,16 @@ export function DynamicTable<T = any>({
                     <div style={{ fontWeight: 600 }}>Loading records…</div>
                   </td>
                 </tr>
-              ) : processedContent.length === 0 ? (
+              ) : paginatedContent.length === 0 ? (
                 <tr>
-                  <td colSpan={visibleColumns.length + (actions || rowActions ? 1 : 0)} style={{ padding: 48, textAlign: 'center', color: '#64748B' }}>
+                  <td colSpan={visibleColumns.length + (actions || rowActions ? 1 : 0)} style={{ padding: 48, textAlign: 'center', color: 'var(--text-muted, #64748B)' }}>
                     <div style={{ fontSize: '1.4rem', marginBottom: 6 }}>📭</div>
-                    <div style={{ fontWeight: 700, color: '#0F172A', marginBottom: 2 }}>{emptyMessage || 'No records found'}</div>
+                    <div style={{ fontWeight: 700, color: 'var(--text-main, #0F172A)', marginBottom: 2 }}>{emptyMessage || 'No records found'}</div>
                     <div style={{ fontSize: '0.76rem' }}>Try clearing filters or search terms</div>
                   </td>
                 </tr>
               ) : (
-                processedContent.map((row, idx) => {
+                paginatedContent.map((row, idx) => {
                   const rowId = (row as any).id ?? (row as any)._id ?? idx;
 
                   return (
@@ -2200,9 +2704,15 @@ export function DynamicTable<T = any>({
                         {Boolean(actions || rowActions) && (
                           <td
                             style={{
-                              padding: compact ? '8px 12px' : '12px 16px',
+                              position: 'sticky',
+                              right: 0,
+                              zIndex: 1,
+                              backgroundColor: 'var(--surface-card, #FFFFFF)',
+                              boxShadow: '-6px 0 12px -4px rgba(15, 23, 42, 0.06)',
+                              padding: compact ? '8px 12px' : '11px 14px',
                               textAlign: 'right',
                               verticalAlign: 'middle',
+                              whiteSpace: 'nowrap',
                             }}
                             onClick={(e) => e.stopPropagation()}
                           >
@@ -2383,8 +2893,8 @@ export function DynamicTable<T = any>({
                           }}
                         >
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 6, marginBottom: 6 }}>
-                            <span style={{ fontWeight: 800, fontSize: '0.82rem', color: '#0F172A', letterSpacing: '-0.01em' }}>
-                              {(item as any).code || `#${String((item as any).id || i + 1).slice(0, 8)}`}
+                            <span style={{ fontWeight: 800, fontSize: '0.82rem', color: 'var(--text-main, #0F172A)', letterSpacing: '-0.01em' }}>
+                              {(item as any).code || (item as any).name || (item as any).title || (item as any).shopName || (item as any).storeName || `#${String((item as any).id || i + 1).slice(0, 8)}`}
                             </span>
                             {((item as any).stageCode || (item as any).deliveryStatus || (item as any).status) && (
                               <span
@@ -2403,17 +2913,30 @@ export function DynamicTable<T = any>({
                             )}
                           </div>
 
-                          {((item as any).customerName || (item as any).storeName) && (
-                            <div style={{ fontSize: '0.78rem', fontWeight: 600, color: '#1E293B', marginBottom: 2 }}>
-                              {(item as any).customerName || (item as any).storeName}
-                            </div>
-                          )}
-
-                          {(item as any).itemsSummary && (
-                            <div style={{ fontSize: '0.72rem', color: '#64748B', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginBottom: 6 }}>
-                              {(item as any).itemsSummary}
-                            </div>
-                          )}
+                          {(() => {
+                            const detailCols = visibleColumns
+                              .filter((c) => !['status', 'stagecode', 'stagename', 'deliverystatus', 'code', 'id'].includes(String(c.key).toLowerCase()))
+                              .slice(0, 3);
+                            if (detailCols.length > 0) {
+                              return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginBottom: 6 }}>
+                                  {detailCols.map((col) => (
+                                    <div key={col.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: '0.73rem' }}>
+                                      <span style={{ color: 'var(--text-muted, #64748B)', flexShrink: 0 }}>{col.label || (col as any).header || col.key}</span>
+                                      <span style={{ fontWeight: 600, color: 'var(--text-main, #1E293B)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {renderCellContent(item, col)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            }
+                            return ((item as any).customerName || (item as any).storeName) ? (
+                              <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main, #1E293B)', marginBottom: 2 }}>
+                                {(item as any).customerName || (item as any).storeName}
+                              </div>
+                            ) : null;
+                          })()}
 
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
                             {(item as any).totalAmount !== undefined && (
@@ -2503,14 +3026,14 @@ export function DynamicTable<T = any>({
             <div style={{ gridColumn: '1 / -1', padding: 48, textAlign: 'center', color: '#64748B' }}>
               Loading cards…
             </div>
-          ) : processedContent.length === 0 ? (
-            <div style={{ gridColumn: '1 / -1', padding: 48, textAlign: 'center', color: '#64748B' }}>
+          ) : paginatedContent.length === 0 ? (
+            <div style={{ gridColumn: '1 / -1', padding: 48, textAlign: 'center', color: 'var(--text-muted, #64748B)' }}>
               <div style={{ fontSize: '1.4rem', marginBottom: 6 }}>📭</div>
-              <div style={{ fontWeight: 700, color: '#0F172A', marginBottom: 2 }}>{emptyMessage || 'No records found'}</div>
+              <div style={{ fontWeight: 700, color: 'var(--text-main, #0F172A)', marginBottom: 2 }}>{emptyMessage || 'No records found'}</div>
               <div style={{ fontSize: '0.76rem' }}>Try clearing filters or search terms</div>
             </div>
           ) : (
-            processedContent.map((item, idx) => {
+            paginatedContent.map((item, idx) => {
               const currentStage = getRowStage(item, stageKey);
               const allowedNext: StageTransitionOption[] = (item as any).allowedNextTransitions || [];
 
@@ -2551,9 +3074,9 @@ export function DynamicTable<T = any>({
                     e.currentTarget.style.boxShadow = '0 1px 3px rgba(15, 23, 42, 0.04)';
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontWeight: 800, fontSize: '0.85rem', color: '#0F172A' }}>
-                      {(item as any).code || `#${String((item as any).id || idx + 1).slice(0, 8)}`}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontWeight: 800, fontSize: '0.85rem', color: 'var(--text-main, #0F172A)' }}>
+                      {(item as any).code || (item as any).name || (item as any).title || (item as any).shopName || (item as any).storeName || (item as any).username || `#${String((item as any).id || idx + 1).slice(0, 8)}`}
                     </span>
                     {currentStage && (
                       <span
@@ -2572,17 +3095,39 @@ export function DynamicTable<T = any>({
                     )}
                   </div>
 
-                  {((item as any).customerName || (item as any).storeName) && (
-                    <div style={{ fontSize: '0.8rem', fontWeight: 600, color: '#1E293B' }}>
-                      {(item as any).customerName || (item as any).storeName}
-                    </div>
-                  )}
-
-                  {(item as any).itemsSummary && (
-                    <div style={{ fontSize: '0.74rem', color: '#64748B' }}>
-                      {(item as any).itemsSummary}
-                    </div>
-                  )}
+                  {(() => {
+                    const detailCols = visibleColumns
+                      .filter((c) => !['status', 'stagecode', 'stagename', 'deliverystatus', 'code', 'id'].includes(String(c.key).toLowerCase()))
+                      .slice(0, 5);
+                    if (detailCols.length > 0) {
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: '1px solid var(--border-subtle, #F1F5F9)' }}>
+                          {detailCols.map((col) => (
+                            <div key={col.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: '0.76rem' }}>
+                              <span style={{ color: 'var(--text-muted, #64748B)', flexShrink: 0 }}>{col.label || (col as any).header || col.key}</span>
+                              <span style={{ fontWeight: 600, color: 'var(--text-main, #1E293B)', textAlign: 'right', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {renderCellContent(item, col)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    }
+                    return (
+                      <>
+                        {((item as any).customerName || (item as any).storeName) && (
+                          <div style={{ fontSize: '0.8rem', fontWeight: 600, color: '#1E293B' }}>
+                            {(item as any).customerName || (item as any).storeName}
+                          </div>
+                        )}
+                        {(item as any).itemsSummary && (
+                          <div style={{ fontSize: '0.74rem', color: '#64748B' }}>
+                            {(item as any).itemsSummary}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
 
                   <div
                     style={{
@@ -2671,15 +3216,20 @@ export function DynamicTable<T = any>({
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <span>Rows per page:</span>
           <select
-            value={normalizedData.pageSize}
-            onChange={(e) => onRowsPerPageChange?.(Number(e.target.value))}
+            value={effectivePageSize}
+            onChange={(e) => {
+              const nextSize = Number(e.target.value);
+              setInternalPageSize(nextSize);
+              setInternalPage(0);
+              onRowsPerPageChange?.(nextSize);
+            }}
             style={{
               padding: '3px 6px',
               borderRadius: 6,
-              border: '1px solid #CBD5E1',
+              border: '1px solid var(--border-strong, #CBD5E1)',
               fontSize: '0.78rem',
-              backgroundColor: '#FFFFFF',
-              color: '#0F172A',
+              backgroundColor: 'var(--surface-card, #FFFFFF)',
+              color: 'var(--text-main, #0F172A)',
             }}
           >
             {pageSizeOptions.map((sz) => (
@@ -2687,8 +3237,8 @@ export function DynamicTable<T = any>({
             ))}
           </select>
           <span>
-            {processedContent.length > 0
-              ? `${normalizedData.pageNumber * normalizedData.pageSize + 1}–${Math.min((normalizedData.pageNumber + 1) * normalizedData.pageSize, processedContent.length)} of ${processedContent.length}`
+            {effectiveTotalElements > 0
+              ? `${effectivePageNumber * effectivePageSize + 1}–${Math.min((effectivePageNumber + 1) * effectivePageSize, effectiveTotalElements)} of ${effectiveTotalElements}`
               : '0 records'}
           </span>
         </div>
@@ -2696,37 +3246,47 @@ export function DynamicTable<T = any>({
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           <button
             type="button"
-            disabled={normalizedData.pageNumber <= 0}
-            onClick={() => onPageChange?.(normalizedData.pageNumber - 1)}
+            disabled={effectivePageNumber <= 0}
+            onClick={() => {
+              const prev = Math.max(0, effectivePageNumber - 1);
+              setInternalPage(prev);
+              onPageChange?.(prev);
+            }}
             style={{
               padding: '4px 10px',
               borderRadius: 6,
-              border: '1px solid #CBD5E1',
-              backgroundColor: '#FFFFFF',
+              border: '1px solid var(--border-strong, #CBD5E1)',
+              backgroundColor: 'var(--surface-card, #FFFFFF)',
+              color: 'var(--text-main, #0F172A)',
               fontSize: '0.78rem',
               fontWeight: 600,
-              cursor: normalizedData.pageNumber <= 0 ? 'not-allowed' : 'pointer',
-              opacity: normalizedData.pageNumber <= 0 ? 0.4 : 1,
+              cursor: effectivePageNumber <= 0 ? 'not-allowed' : 'pointer',
+              opacity: effectivePageNumber <= 0 ? 0.4 : 1,
             }}
           >
             ‹ Prev
           </button>
-          <span style={{ fontSize: '0.78rem', color: '#0F172A', fontWeight: 600 }}>
-            Page {normalizedData.pageNumber + 1} of {Math.max(1, normalizedData.totalPages)}
+          <span style={{ fontSize: '0.78rem', color: 'var(--text-main, #0F172A)', fontWeight: 600 }}>
+            Page {effectivePageNumber + 1} of {Math.max(1, effectiveTotalPages)}
           </span>
           <button
             type="button"
-            disabled={normalizedData.last}
-            onClick={() => onPageChange?.(normalizedData.pageNumber + 1)}
+            disabled={effectiveLast}
+            onClick={() => {
+              const next = effectivePageNumber + 1;
+              setInternalPage(next);
+              onPageChange?.(next);
+            }}
             style={{
               padding: '4px 10px',
               borderRadius: 6,
-              border: '1px solid #CBD5E1',
-              backgroundColor: '#FFFFFF',
+              border: '1px solid var(--border-strong, #CBD5E1)',
+              backgroundColor: 'var(--surface-card, #FFFFFF)',
+              color: 'var(--text-main, #0F172A)',
               fontSize: '0.78rem',
               fontWeight: 600,
-              cursor: normalizedData.last ? 'not-allowed' : 'pointer',
-              opacity: normalizedData.last ? 0.4 : 1,
+              cursor: effectiveLast ? 'not-allowed' : 'pointer',
+              opacity: effectiveLast ? 0.4 : 1,
             }}
           >
             Next ›

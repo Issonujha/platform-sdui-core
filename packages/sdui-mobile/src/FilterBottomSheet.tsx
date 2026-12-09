@@ -20,6 +20,11 @@ export interface FilterBottomSheetTheme {
   borderColor?: string;
 }
 
+export interface FilterBottomSheetSortOption {
+  key: string;
+  label: string;
+}
+
 export interface FilterBottomSheetProps {
   visible: boolean;
   filters: FilterDef[];
@@ -31,6 +36,10 @@ export interface FilterBottomSheetProps {
   applyText?: string;
   resetText?: string;
   theme?: FilterBottomSheetTheme;
+  sortOptions?: FilterBottomSheetSortOption[];
+  sortBy?: string;
+  sortDir?: 'ASC' | 'DESC';
+  onSortChange?: (sortBy: string, sortDir: 'ASC' | 'DESC') => void;
 }
 
 export function FilterBottomSheet({
@@ -44,6 +53,10 @@ export function FilterBottomSheet({
   applyText = 'Apply Filters',
   resetText = 'Reset All',
   theme = {},
+  sortOptions,
+  sortBy,
+  sortDir = 'DESC',
+  onSortChange,
 }: FilterBottomSheetProps) {
   const primaryColor = theme.primaryColor || '#4F46E5';
   const surfaceColor = theme.surfaceColor || '#FFFFFF';
@@ -52,10 +65,14 @@ export function FilterBottomSheet({
   const borderColor = theme.borderColor || '#E2E8F0';
 
   const [draftValues, setDraftValues] = useState<Record<string, unknown>>(activeValues);
+  const [draftSortBy, setDraftSortBy] = useState<string | undefined>(sortBy);
+  const [draftSortDir, setDraftSortDir] = useState<'ASC' | 'DESC'>(sortDir);
 
   useEffect(() => {
     setDraftValues(activeValues);
-  }, [activeValues, visible]);
+    setDraftSortBy(sortBy);
+    setDraftSortDir(sortDir);
+  }, [activeValues, sortBy, sortDir, visible]);
 
   const handleSelectOption = (filterKey: string, optionValue: unknown, isMulti?: boolean) => {
     setDraftValues((prev) => {
@@ -65,7 +82,18 @@ export function FilterBottomSheet({
         const nextList = exists
           ? currentList.filter((v) => v !== optionValue)
           : [...currentList, optionValue];
+        if (nextList.length === 0) {
+          const next = { ...prev };
+          delete next[filterKey];
+          return next;
+        }
         return { ...prev, [filterKey]: nextList };
+      }
+      // Toggle off when tapping the already-selected single option
+      if (prev[filterKey] === optionValue) {
+        const next = { ...prev };
+        delete next[filterKey];
+        return next;
       }
       return { ...prev, [filterKey]: optionValue };
     });
@@ -92,12 +120,15 @@ export function FilterBottomSheet({
 
   const handleApply = () => {
     onApply?.(draftValues);
+    if (draftSortBy && onSortChange) {
+      onSortChange(draftSortBy, draftSortDir);
+    }
     onClose();
   };
 
   const activeCount = Object.keys(draftValues).filter((k) => {
     const val = draftValues[k];
-    if (val === null || val === undefined || val === '') return false;
+    if (val === null || val === undefined || val === '' || val === 'ALL' || val === 'all') return false;
     if (Array.isArray(val) && val.length === 0) return false;
     return true;
   }).length;
@@ -128,8 +159,43 @@ export function FilterBottomSheet({
 
           {/* Filter Dimensions List */}
           <ScrollView style={styles.scrollArea} contentContainerStyle={styles.scrollContent}>
+            {sortOptions && sortOptions.length > 0 && (
+              <View style={[styles.filterGroup, { borderBottomColor: borderColor }]}>
+                <Text style={[styles.filterLabel, { color: textColor }]}>Sort By</Text>
+                <View style={styles.optionsWrap}>
+                  {sortOptions.map((opt) => {
+                    const isSelected = draftSortBy === opt.key;
+                    return (
+                      <TouchableOpacity
+                        key={opt.key}
+                        style={[
+                          styles.optionPill,
+                          {
+                            borderColor: isSelected ? primaryColor : borderColor,
+                            backgroundColor: isSelected ? primaryColor : 'transparent',
+                          },
+                        ]}
+                        onPress={() => {
+                          if (isSelected) {
+                            setDraftSortDir((d) => (d === 'ASC' ? 'DESC' : 'ASC'));
+                          } else {
+                            setDraftSortBy(opt.key);
+                            setDraftSortDir('DESC');
+                          }
+                        }}
+                      >
+                        <Text style={[styles.optionPillText, { color: isSelected ? '#FFFFFF' : textColor }]}>
+                          {opt.label}{isSelected ? (draftSortDir === 'ASC' ? ' ↑' : ' ↓') : ''}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+            )}
             {filters.map((filter) => {
               const currentValue = draftValues[filter.key];
+              const isMulti = filter.type === 'MULTI_SELECT' || (filter.type === 'FACET' && Boolean(filter.multiple));
 
               return (
                 <View key={filter.key} style={[styles.filterGroup, { borderBottomColor: borderColor }]}>
@@ -140,7 +206,7 @@ export function FilterBottomSheet({
                     filter.options && (
                       <View style={styles.optionsWrap}>
                         {filter.options.map((opt) => {
-                          const isSelected = filter.type === 'MULTI_SELECT'
+                          const isSelected = isMulti
                             ? Array.isArray(currentValue) && (currentValue as unknown[]).includes(opt.value)
                             : currentValue === opt.value;
 
@@ -154,9 +220,7 @@ export function FilterBottomSheet({
                                   backgroundColor: isSelected ? primaryColor : 'transparent',
                                 },
                               ]}
-                              onPress={() =>
-                                handleSelectOption(filter.key, opt.value, filter.type === 'MULTI_SELECT')
-                              }
+                              onPress={() => handleSelectOption(filter.key, opt.value, isMulti)}
                             >
                               <Text
                                 style={[
@@ -224,8 +288,8 @@ export function FilterBottomSheet({
                     </View>
                   )}
 
-                  {/* SEARCH QUERY INPUT */}
-                  {filter.type === 'SEARCH' && (
+                  {/* SEARCH / LOOKUP QUERY INPUT */}
+                  {(filter.type === 'SEARCH' || filter.type === 'LOOKUP') && (
                     <TextInput
                       style={[styles.searchInput, { borderColor, color: textColor }]}
                       placeholder={filter.placeholder || `Search ${filter.label}...`}
