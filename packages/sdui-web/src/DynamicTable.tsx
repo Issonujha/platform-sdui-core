@@ -214,18 +214,40 @@ export function DynamicTable<T = any>({
   const normalizedData: DataTableResponse<T> = useMemo(() => {
     if (isResponseObject) {
       const resp = rawData as DataTableResponse<T>;
+      const resolvedContent = Array.isArray(resp.content) ? resp.content : [];
+      const resolvedTotalElements =
+        typeof resp.totalElements === 'number' ? resp.totalElements : resolvedContent.length;
+      const resolvedPageSize =
+        typeof resp.pageSize === 'number' && resp.pageSize > 0
+          ? resp.pageSize
+          : typeof (resp as any).size === 'number' && (resp as any).size > 0
+          ? (resp as any).size
+          : defaultRowsPerPage;
+      const resolvedPageNumber =
+        typeof resp.pageNumber === 'number'
+          ? resp.pageNumber
+          : typeof (resp as any).page === 'number'
+          ? (resp as any).page
+          : typeof (resp as any).number === 'number'
+          ? (resp as any).number
+          : 0;
+      const computedTotalPages = Math.max(1, Math.ceil(resolvedTotalElements / Math.max(1, resolvedPageSize)));
+      const resolvedTotalPages =
+        typeof resp.totalPages === 'number' && resp.totalPages > 0
+          ? (resolvedTotalElements > resolvedPageSize ? Math.max(resp.totalPages, computedTotalPages) : resp.totalPages)
+          : computedTotalPages;
       const resolvedLast =
         typeof resp.last === 'boolean'
           ? resp.last
           : typeof (resp as any).isLast === 'boolean'
           ? (resp as any).isLast
-          : true;
+          : resolvedPageNumber >= resolvedTotalPages - 1;
       return {
-        content: Array.isArray(resp.content) ? resp.content : [],
-        totalElements: typeof resp.totalElements === 'number' ? resp.totalElements : (resp.content?.length || 0),
-        totalPages: typeof resp.totalPages === 'number' ? resp.totalPages : 1,
-        pageNumber: typeof resp.pageNumber === 'number' ? resp.pageNumber : 0,
-        pageSize: typeof resp.pageSize === 'number' ? resp.pageSize : defaultRowsPerPage,
+        content: resolvedContent,
+        totalElements: resolvedTotalElements,
+        totalPages: resolvedTotalPages,
+        pageNumber: resolvedPageNumber,
+        pageSize: resolvedPageSize,
         last: resolvedLast,
         columns: Array.isArray(resp.columns) ? resp.columns : [],
         filters: Array.isArray(resp.filters) ? resp.filters : [],
@@ -251,6 +273,31 @@ export function DynamicTable<T = any>({
       enableLiveReload: typeof enableLiveReload === 'boolean' ? enableLiveReload : true,
     };
   }, [rawData, isResponseObject, defaultRowsPerPage, enableExport, enableLiveReload]);
+
+  // Measure root container width so expanded rows stay sticky and viewport-constrained on wide tables
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || !renderExpandedRow || typeof window === 'undefined') return undefined;
+
+    const updateWidth = () => {
+      const next = Math.floor(el.getBoundingClientRect().width);
+      setContainerWidth((prev) => (prev !== next ? next : prev));
+    };
+
+    updateWidth();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateWidth);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, [renderExpandedRow]);
 
   // Dynamic View Mode + responsive mobile-web auto-cards
   const userToggledViewRef = useRef(false);
@@ -1412,8 +1459,13 @@ export function DynamicTable<T = any>({
       );
     }
 
-    // 10. Foreign Entity Object
-    if (typeof val === 'object' && !React.isValidElement(val)) {
+    // 10. Pre-rendered React element (e.g. type === 'custom')
+    if (React.isValidElement(val)) {
+      return val;
+    }
+
+    // 11. Foreign Entity Object
+    if (typeof val === 'object') {
       const display = extractEntityDisplay(val);
       const sub = (val as any).email || (val as any).phoneNumber || (val as any).sublabel || (val as any).address;
       return (
@@ -1428,7 +1480,7 @@ export function DynamicTable<T = any>({
       );
     }
 
-    // 11. Default Text
+    // 12. Default Text
     return (
       <span style={{ fontSize: '0.82rem', color: '#1E293B', fontWeight: 500 }}>
         {String(val)}
@@ -1438,6 +1490,7 @@ export function DynamicTable<T = any>({
 
   return (
     <div
+      ref={rootRef}
       className={`sdui-dynamic-table-root${isFullPage ? ' sdui-dt-fullpage' : ''}`}
       style={
         isFullPage
@@ -2770,10 +2823,20 @@ export function DynamicTable<T = any>({
                               borderBottom: '1px solid #E2E8F0',
                             }}
                           >
-                            {renderExpandedRow(row, {
-                              isExpanded: true,
-                              toggleExpand: () => toggleRowExpansion(rowId),
-                            })}
+                            <div
+                              style={{
+                                position: 'sticky',
+                                left: 0,
+                                width: containerWidth > 0 ? `${Math.max(containerWidth - 40, 280)}px` : '100%',
+                                maxWidth: '100%',
+                                boxSizing: 'border-box',
+                              }}
+                            >
+                              {renderExpandedRow(row, {
+                                isExpanded: true,
+                                toggleExpand: () => toggleRowExpansion(rowId),
+                              })}
+                            </div>
                           </td>
                         </tr>
                       )}
