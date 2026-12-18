@@ -411,24 +411,63 @@ export function DynamicTable<T = any>({
     });
   }, []);
 
-  // Column header filter popover state + viewport anchor rect (prevents overflowX clipping)
+  // Column header filter popover state + viewport anchor rect (portaled to body to prevent overflowX/transform offset)
   const [activeHeaderFilterCol, setActiveHeaderFilterCol] = useState<string | null>(null);
   const [headerFilterAnchor, setHeaderFilterAnchor] = useState<{ top: number; left: number; right: number; alignRight: boolean } | null>(null);
   const headerFilterPopoverRef = useRef<HTMLDivElement>(null);
+  const headerFilterTriggerRef = useRef<HTMLElement | null>(null);
+  const headerFilterAlignRef = useRef<'left' | 'center' | 'right' | undefined>(undefined);
+
+  const computeHeaderFilterAnchor = useCallback((el: HTMLElement, colAlign?: 'left' | 'center' | 'right') => {
+    const rect = el.getBoundingClientRect();
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    return {
+      top: rect.bottom + 6,
+      left: Math.min(Math.max(8, rect.left), Math.max(8, vw - 248)),
+      right: Math.max(8, vw - rect.right),
+      alignRight: colAlign === 'right' || rect.left > vw - 260,
+    };
+  }, []);
 
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (headerFilterPopoverRef.current && !headerFilterPopoverRef.current.contains(event.target as Node)) {
+    if (!activeHeaderFilterCol) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (headerFilterPopoverRef.current?.contains(target)) return;
+      if (headerFilterTriggerRef.current?.contains(target)) return;
+      setActiveHeaderFilterCol(null);
+    };
+
+    const handleReposition = () => {
+      const trigger = headerFilterTriggerRef.current;
+      if (!trigger || !trigger.isConnected) {
         setActiveHeaderFilterCol(null);
+        return;
       }
-    }
-    if (activeHeaderFilterCol) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
+      const rect = trigger.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+        setActiveHeaderFilterCol(null);
+        return;
+      }
+      setHeaderFilterAnchor(computeHeaderFilterAnchor(trigger, headerFilterAlignRef.current));
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActiveHeaderFilterCol(null);
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    window.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+      window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [activeHeaderFilterCol]);
+  }, [activeHeaderFilterCol, computeHeaderFilterAnchor]);
 
   // Sorting state (client-side + parent notification)
   const [internalSortBy, setInternalSortBy] = useState<string | undefined>(normalizedData.sortBy);
@@ -2581,14 +2620,15 @@ export function DynamicTable<T = any>({
                             title={isFilterActive ? `Filtered by: ${filterVal} (Click to change)` : `Filter by ${col.label || col.key}`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                              setHeaderFilterAnchor({
-                                top: rect.bottom + 4,
-                                left: rect.left,
-                                right: typeof window !== 'undefined' ? window.innerWidth - rect.right : 0,
-                                alignRight: col.align === 'right' || (typeof window !== 'undefined' && rect.left > window.innerWidth - 260),
-                              });
-                              setActiveHeaderFilterCol((prev) => (prev === col.key ? null : col.key));
+                              if (activeHeaderFilterCol === col.key) {
+                                setActiveHeaderFilterCol(null);
+                                return;
+                              }
+                              const el = e.currentTarget as HTMLElement;
+                              headerFilterTriggerRef.current = el;
+                              headerFilterAlignRef.current = col.align;
+                              setHeaderFilterAnchor(computeHeaderFilterAnchor(el, col.align));
+                              setActiveHeaderFilterCol(col.key);
                             }}
                             style={{
                               border: isFilterActive ? '1px solid var(--color-primary, #6366F1)' : '1px solid #CBD5E1',
@@ -2620,84 +2660,88 @@ export function DynamicTable<T = any>({
                         )}
                       </div>
 
-                      {/* Column Header Floating Filter Dropdown (fixed positioning avoids overflowX clipping) */}
-                      {isPopoverOpen && boundFilter && (
-                        <div
-                          ref={headerFilterPopoverRef}
-                          onClick={(e) => e.stopPropagation()}
-                          style={{
-                            position: 'fixed',
-                            top: headerFilterAnchor ? Math.min(headerFilterAnchor.top, (typeof window !== 'undefined' ? window.innerHeight - 280 : 500)) : 80,
-                            left: headerFilterAnchor && !headerFilterAnchor.alignRight ? Math.max(8, headerFilterAnchor.left) : 'auto',
-                            right: headerFilterAnchor && headerFilterAnchor.alignRight ? Math.max(8, headerFilterAnchor.right) : 'auto',
-                            minWidth: 230,
-                            maxWidth: 300,
-                            backgroundColor: 'var(--surface-card, #FFFFFF)',
-                            color: 'var(--text-main, #0F172A)',
-                            borderRadius: 12,
-                            padding: '12px 14px',
-                            boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.22), 0 8px 10px -6px rgba(15, 23, 42, 0.14)',
-                            border: '1px solid var(--border-strong, #CBD5E1)',
-                            zIndex: 1400,
-                            textTransform: 'none',
-                            fontWeight: 'normal',
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                            <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#0F172A' }}>
-                              Filter {col.label || (col as any).header || col.key}
-                            </span>
-                            {isFilterActive && (
+                      {/* Column Header Floating Filter Dropdown (portaled to body so fixed positioning matches viewport rect) */}
+                      {isPopoverOpen && boundFilter && (() => {
+                        const popoverNode = (
+                          <div
+                            ref={headerFilterPopoverRef}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{
+                              position: 'fixed',
+                              top: headerFilterAnchor ? Math.min(headerFilterAnchor.top, (typeof window !== 'undefined' ? window.innerHeight - 280 : 500)) : 80,
+                              left: headerFilterAnchor && !headerFilterAnchor.alignRight ? Math.max(8, headerFilterAnchor.left) : 'auto',
+                              right: headerFilterAnchor && headerFilterAnchor.alignRight ? Math.max(8, headerFilterAnchor.right) : 'auto',
+                              minWidth: 230,
+                              maxWidth: 300,
+                              backgroundColor: 'var(--surface-card, #FFFFFF)',
+                              color: 'var(--text-main, #0F172A)',
+                              borderRadius: 12,
+                              padding: '12px 14px',
+                              boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.22), 0 8px 10px -6px rgba(15, 23, 42, 0.14)',
+                              border: '1px solid var(--border-strong, #CBD5E1)',
+                              zIndex: 100001,
+                              textTransform: 'none',
+                              fontWeight: 'normal',
+                              fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                              <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#0F172A' }}>
+                                Filter {col.label || (col as any).header || col.key}
+                              </span>
+                              {isFilterActive && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = { ...effectiveFilters };
+                                    delete next[boundFilter.key];
+                                    setInternalFilters(next);
+                                    onFilterChange?.(next);
+                                    setActiveHeaderFilterCol(null);
+                                  }}
+                                  style={{
+                                    border: 'none',
+                                    background: 'transparent',
+                                    color: '#EF4444',
+                                    fontSize: '0.7rem',
+                                    fontWeight: 700,
+                                    cursor: 'pointer',
+                                    padding: 0,
+                                  }}
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+
+                            {renderFilterControl(boundFilter, {
+                              autoFocus: true,
+                              placeholder: boundFilter.placeholder || `Filter by ${col.label || (col as any).header || col.key}…`,
+                              allLabel: `All (${col.label || (col as any).header || col.key})`,
+                            })}
+
+                            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10, gap: 6 }}>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const next = { ...effectiveFilters };
-                                  delete next[boundFilter.key];
-                                  setInternalFilters(next);
-                                  onFilterChange?.(next);
-                                  setActiveHeaderFilterCol(null);
-                                }}
+                                onClick={() => setActiveHeaderFilterCol(null)}
                                 style={{
+                                  padding: '4px 12px',
+                                  borderRadius: 6,
                                   border: 'none',
-                                  background: 'transparent',
-                                  color: '#EF4444',
-                                  fontSize: '0.7rem',
+                                  backgroundColor: 'var(--color-primary, #6366F1)',
+                                  color: '#FFFFFF',
+                                  fontSize: '0.72rem',
                                   fontWeight: 700,
                                   cursor: 'pointer',
-                                  padding: 0,
                                 }}
                               >
-                                Clear
+                                Done
                               </button>
-                            )}
+                            </div>
                           </div>
-
-                          {renderFilterControl(boundFilter, {
-                            autoFocus: true,
-                            placeholder: boundFilter.placeholder || `Filter by ${col.label || (col as any).header || col.key}…`,
-                            allLabel: `All (${col.label || (col as any).header || col.key})`,
-                          })}
-
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10, gap: 6 }}>
-                            <button
-                              type="button"
-                              onClick={() => setActiveHeaderFilterCol(null)}
-                              style={{
-                                padding: '4px 12px',
-                                borderRadius: 6,
-                                border: 'none',
-                                backgroundColor: 'var(--color-primary, #6366F1)',
-                                color: '#FFFFFF',
-                                fontSize: '0.72rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                              }}
-                            >
-                              Done
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                        );
+                        return typeof document !== 'undefined' ? createPortal(popoverNode, document.body) : popoverNode;
+                      })()}
                       {/* Column Resize Handle */}
                       {enableColumnResize && (
                         <span
